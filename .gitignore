@@ -1,0 +1,82 @@
+# =========================
+# Python
+# =========================
+__pycache__/
+*.py[cod]
+*$py.class
+
+# C extensions
+*.so
+*.pyd
+*.dll
+
+# Virtualenv / env manager
+.venv/
+venv/
+env/
+.conda/
+*.egg-info/
+.eggs/
+dist/
+build/
+
+# Jupyter
+.ipynb_checkpoints/
+*.ipynb
+
+# =========================
+# OS / Editor junk
+# =========================
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# =========================
+# Streamlit
+# =========================
+.streamlit/secrets.toml
+.streamlit/config.toml
+
+# =========================
+# Config / Secrets
+# =========================
+.env
+.env.*.local
+*.log
+
+# =========================
+# App data: dokumen & index
+# =========================
+# raw & processed data
+data/raw/*
+!data/raw/.gitkeep
+
+data/processed/*
+!data/processed/.gitkeep
+
+# store: index, cache, logs
+store/*
+!store/.gitkeep
+
+# Kalau kamu mau commit struktur subfolder, bisa tambah:
+# store/logs/*
+# !store/logs/.gitkeep
+
+# FAISS artifacts (kalau tersesat di luar store)
+faiss.index
+meta.pkl
+faiss_params.json
+
+# Cache MinHash / embedding (kalau ada di luar data/processed)
+cache/
+.proc_cache/
+
+# =========================
+# Misc
+# =========================
+# ollama / model cache lokal (kalau ada di repo)
+models/
+checkpoints/

@@ -1,0 +1,17 @@
+streamlit>=1.36.0
+sentence-transformers>=3.0.0
+faiss-cpu>=1.8.0
+python-dotenv>=1.0.1
+pydantic>=2.7
+numpy>=1.26
+pandas>=2.2
+tqdm>=4.66
+rank-bm25>=0.2.2
+requests>=2.32
+# Loaders & OCR
+pypdf>=5.0.0
+docx2txt>=0.8
+pymupdf>=1.24.9
+pillow>=10.4.0
+pdf2image>=1.17.0
+pytesseract>=0.3.13

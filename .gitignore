@@ -80,3 +80,5 @@ cache/
 # ollama / model cache lokal (kalau ada di repo)
 models/
 checkpoints/
+
+logs/

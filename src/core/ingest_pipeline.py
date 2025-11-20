@@ -7,7 +7,6 @@ import pickle
 import hashlib
 from pathlib import Path
 from typing import Dict, List, Tuple, Any, Optional
-import re 
 
 import numpy as np
 from sentence_transformers import SentenceTransformer
@@ -19,11 +18,11 @@ try:
     import faiss  # type: ignore
 
     try:
-        from faiss import (  # type: ignore
+        from faiss import (
             StandardGpuResources,
             index_cpu_to_gpu,
             index_gpu_to_cpu,
-        )
+        )  # type: ignore
 
         HAVE_FAISS_GPU = True
     except Exception:
@@ -40,11 +39,18 @@ from .loaders import (
     pdf_pages_fitz,
     pdf_pages_pypdf,
     pdf_pages_ocr,
-    pdf_pages_pdftotext_cmd,
 )
 
-# ---- chunking module ----
-from .chunking import chunk_pages
+# ---- new chunkers ----
+from .chunkers.chunk_utils import (
+    classify_doc_type,
+    load_docx_structured,
+)
+from .chunkers.chunk_academic import (
+    chunk_academic,
+    chunk_academic_docx,
+)
+from .chunkers.chunk_simple import chunk_simple
 
 load_dotenv()
 
@@ -62,6 +68,9 @@ EMBED_BATCH_BASE = int(os.getenv("EMBED_BATCH_BASE", "128"))
 EMBED_DEVICE = os.getenv("EMBED_DEVICE", "auto")  # auto|cuda|cpu
 EMBED_DTYPE = os.getenv("EMBED_DTYPE", "fp16")  # fp16|fp32
 
+CHAR_CHUNK_SIZE = int(os.getenv("CHAR_CHUNK_SIZE", "4000"))
+CHAR_CHUNK_OVERLAP = int(os.getenv("CHAR_CHUNK_OVERLAP", "600"))
+
 PDF_MIN_TEXT_CHARS = int(os.getenv("PDF_MIN_TEXT_CHARS", "500"))
 PAGE_MIN_TEXT_CHARS = int(os.getenv("PAGE_MIN_TEXT_CHARS", "120"))
 OCR_LANG = os.getenv("OCR_LANG", "eng+ind")
@@ -70,12 +79,12 @@ OCR_DPI = int(os.getenv("OCR_DPI", "300"))
 MANIFEST_PATH = PROC_DIR / "manifest.json"
 
 # ---- MinHash dedup params ----
-MINHASH_PERM = int(os.getenv("MINHASH_PERM", "64"))  # total permutations
-MINHASH_BANDS = int(os.getenv("MINHASH_BANDS", "8"))  # number of bands
+MINHASH_PERM = int(os.getenv("MINHASH_PERM", "64"))
+MINHASH_BANDS = int(os.getenv("MINHASH_BANDS", "8"))
 MINHASH_THRESHOLD = float(os.getenv("MINHASH_THRESH", "0.82"))
 SHINGLE_N = int(os.getenv("MINHASH_SHINGLE_N", "5"))
 
-# ---- Gates (bisa di-override dari ENV/UI) ----
+# ---- Gates ----
 FAISS_PQ_MIN_CHUNKS_DEFAULT = int(os.getenv("FAISS_PQ_MIN_CHUNKS", "8000"))
 FAISS_IVF_MIN_CHUNKS_DEFAULT = int(os.getenv("FAISS_IVF_MIN_CHUNKS", "1000"))
 
@@ -112,13 +121,17 @@ def _rel(p: Path) -> str:
         return str(p)
 
 
-# ===================== Extract per file (pages) =====================
+# ===================== Extract & chunk per file =====================
 def _extract_text_pages(path: Path) -> List[Tuple[int, str]]:
     """
     Return list of (page_num, text). For non-PDF, page_num=0.
-    Uses PyMuPDF -> pypdf -> OCR fallback per page (robust to broken PDFs).
+
+    Untuk DOCX, kita tidak gunakan lagi di sini (DOCX di-handle terpisah di _chunk_file),
+    jadi branch DOCX bisa dibiarkan kosong atau return [].
     """
     ext = path.suffix.lower()
+
+    # ---------- Non-PDF ----------
     if ext == ".md":
         t = simple_markdown_loader(path)
         return [(0, t)] if t else []
@@ -126,25 +139,33 @@ def _extract_text_pages(path: Path) -> List[Tuple[int, str]]:
         t = read_text_file(path)
         return [(0, t)] if t else []
     if ext == ".docx":
-        try:
-            import docx2txt
+        # DOCX sekarang di-handle oleh load_docx_structured di _chunk_file
+        return []
 
-            t = docx2txt.process(str(path)) or ""
-        except Exception:
-            t = ""
-        return [(0, t)] if t else []
-
+    # ---------- Other non-PDF ----------
     if ext != ".pdf":
         return []
 
-    # --- PDF: try multiple extractors, per-page fallback ---
-    pages_fitz = pdf_pages_fitz(path)  # may be []
-    pages_pypdf = pdf_pages_pypdf(path)  # may be []
+    # ---------- PDF: multi-backend ----------
+    def _normalize_page_list(raw_list):
+        out: List[str] = []
+        for item in raw_list or []:
+            if isinstance(item, tuple) and len(item) >= 2:
+                out.append(str(item[1] or ""))
+            else:
+                out.append(str(item or ""))
+        return out
+
+    pages_fitz_raw = pdf_pages_fitz(path)
+    pages_pypdf_raw = pdf_pages_pypdf(path)
+
+    pages_fitz = _normalize_page_list(pages_fitz_raw)
+    pages_pypdf = _normalize_page_list(pages_pypdf_raw)
+
     pages: List[Tuple[int, str]] = []
 
     max_pages = max(len(pages_fitz), len(pages_pypdf))
     if max_pages == 0:
-        # full-document OCR as last resort
         ocr_all = pdf_pages_ocr(path, dpi=OCR_DPI, lang=OCR_LANG)
         return [(i + 1, p) for i, p in enumerate(ocr_all) if p]
 
@@ -182,14 +203,129 @@ def _extract_text_pages(path: Path) -> List[Tuple[int, str]]:
     return pages
 
 
+def _assign_pages_to_metas(
+    metas: List[Dict[str, Any]],
+    page_spans: List[Dict[str, int]],
+) -> List[Dict[str, Any]]:
+    """
+    Map char_start/char_end -> nomor halaman berdasarkan page_spans.
+    page_spans: [{"page": int, "start": int, "end": int}, ...]
+    """
+    if not metas or not page_spans:
+        return metas
+
+    for m in metas:
+        s = m.get("char_start")
+        e = m.get("char_end")
+        if s is None or e is None:
+            continue
+
+        best_page = None
+        best_overlap = 0
+
+        for ps in page_spans:
+            os_ = max(s, ps["start"])
+            oe_ = min(e, ps["end"])
+            overlap = oe_ - os_
+            if overlap > best_overlap:
+                best_overlap = overlap
+                best_page = ps["page"]
+
+        if best_page is not None:
+            m["page"] = best_page
+
+    return metas
+
+
 def _chunk_file(path: Path):
     """
-    Wrapper: extract pages, then delegate to core.chunking.chunk_pages.
+    Entry-point chunking per file.
+
+    - DOCX: pakai loader terstruktur + chunk_academic_docx (kalau academic)
+    - Selain DOCX: ekstrak per halaman, gabung, klasifikasi doc_type,
+      lalu pakai chunk_academic / chunk_simple.
     """
+    ext = path.suffix.lower()
+
+    # ---------- DOCX: pakai python-docx structured blocks ----------
+    if ext == ".docx":
+        try:
+            blocks = load_docx_structured(path)
+        except Exception as e:
+            print(f"[chunk_debug] failed load_docx_structured for {_rel(path)}: {e}")
+            return [], []
+
+        if not blocks:
+            return [], []
+
+        para_text = "\n\n".join(
+            b["text"] for b in blocks if b.get("type") == "paragraph" and b.get("text")
+        )
+
+        doc_type = classify_doc_type(para_text, path)
+        print(f"[chunk_debug] {_rel(path)} (DOCX) -> doc_type={doc_type}")
+
+        if doc_type == "academic":
+            chunks, metas = chunk_academic_docx(path, blocks, doc_type=doc_type)
+        else:
+            chunks, metas = chunk_simple(path, para_text, doc_type=doc_type)
+
+        if len(chunks) != len(metas):
+            print(
+                f"[chunk_debug] length mismatch for {_rel(path)} (DOCX): "
+                f"chunks={len(chunks)} metas={len(metas)}"
+            )
+
+        print(f"[chunk_debug] {_rel(path)} (DOCX) -> n_chunks={len(chunks)}")
+        return chunks, metas
+
+    # ---------- Non-DOCX: PDF, TXT, dll ----------
     pages = _extract_text_pages(path)
     if not pages:
         return [], []
-    return chunk_pages(path, pages)
+
+    full_text_parts: List[str] = []
+    page_spans: List[Dict[str, int]] = []
+    cursor = 0
+
+    for page_num, t in pages:
+        if not t:
+            continue
+        t_str = t or ""
+        start = cursor
+        full_text_parts.append(t_str)
+        end = start + len(t_str)
+        page_spans.append(
+            {
+                "page": page_num if page_num is not None else 1,
+                "start": start,
+                "end": end,
+            }
+        )
+        cursor = end + 2  # simulasi "\n\n" antar halaman
+
+    if not full_text_parts:
+        return [], []
+
+    full_text = "\n\n".join(full_text_parts)
+
+    doc_type = classify_doc_type(full_text, path)
+
+    if doc_type == "academic":
+        chunks, metas = chunk_academic(path, full_text, doc_type=doc_type)
+    else:
+        chunks, metas = chunk_simple(path, full_text, doc_type=doc_type)
+
+    metas = _assign_pages_to_metas(metas, page_spans)
+
+    if len(chunks) != len(metas):
+        print(
+            f"[chunk_debug] length mismatch for {_rel(path)}: "
+            f"chunks={len(chunks)} metas={len(metas)}"
+        )
+
+    print(f"[chunk_debug] {_rel(path)} -> n_chunks={len(chunks)} doc_type={doc_type}")
+    return chunks, metas
 
 
 # ===================== Cache I/O =====================
@@ -264,11 +400,10 @@ def _encode_texts(
 
 
 # ===================== MinHash de-dup =====================
-_WORD_RE = re.compile(r"[A-Za-z0-9]+")  # tetap
+_WORD_RE = __import__("re").compile(r"[A-Za-z0-9]+")
 
 
 def _tok(text):
-    # Normalisasi ke string/bytes dulu
     if isinstance(text, bytes):
         text = text.decode("utf-8", errors="ignore")
     elif not isinstance(text, str):
@@ -279,6 +414,7 @@ def _tok(text):
 
     return [t.lower() for t in _WORD_RE.findall(text)]
 
+
 def _shingles(tokens: List[str], n: int) -> List[int]:
     if n <= 1:
         return [hash(t) & 0xFFFFFFFF for t in tokens]
@@ -288,6 +424,7 @@ def _shingles(tokens: List[str], n: int) -> List[int]:
     for i in range(len(tokens) - n + 1):
         out.append(hash(" ".join(tokens[i : i + n])) & 0xFFFFFFFF)
     return out
+
 
 def _minhash_signature(shingle_hashes: List[int], seeds: np.ndarray) -> np.ndarray:
     if not shingle_hashes:
@@ -350,7 +487,6 @@ def _dedup_minhash(
         sigs[i] = _minhash_signature(sh, seeds)
         token_sets.append(set(sh))
 
-    # banding
     band_buckets: Dict[Tuple[int, int], List[int]] = {}
     for i in range(n):
         sig = sigs[i]
@@ -358,7 +494,6 @@ def _dedup_minhash(
             key = (b, hash(bytes(sig[b * rows : (b + 1) * rows])) & 0xFFFFFFFF)
             band_buckets.setdefault(key, []).append(i)
 
-    # kandidat
     candidates: set[Tuple[int, int]] = set()
     for ids in band_buckets.values():
         if len(ids) < 2:
@@ -408,7 +543,7 @@ def _dedup_minhash(
     )
 
 
-# ===================== FAISS write helpers (robust) =====================
+# ===================== FAISS write helpers =====================
 def _ensure_dir_writable(p: Path):
     p.parent.mkdir(parents=True, exist_ok=True)
     testfile = p.parent / ".write_test.__tmp__"
@@ -434,8 +569,8 @@ def _atomic_write_index(idx, out_path: Path):
     tmp = out_path.with_suffix(out_path.suffix + ".tmp")
     try:
         idx_cpu = _cpu_index(idx)
-        faiss.write_index(idx_cpu, str(tmp))  # may raise
-        tmp.replace(out_path)  # atomic on same fs
+        faiss.write_index(idx_cpu, str(tmp))  # type: ignore
+        tmp.replace(out_path)
         print(f"[faiss] wrote index atomically -> {out_path}")
     finally:
         try:
@@ -454,16 +589,11 @@ def build_index(
     """
     Rebuild FAISS index (incremental).
     Menulis meta.pkl meski tanpa FAISS agar BM25/LLM-only tetap jalan.
-    faiss_overrides: {FAISS_TYPE, HNSW_M, HNSW_EFCONSTRUCT, IVF_NLIST, IVF_NPROBE,
-                      IVFPQ_NLIST, IVFPQ_NPROBE, IVFPQ_M, IVFPQ_BITS,
-                      FAISS_USE_GPU, FAISS_DEVICE, FAISS_PQ_MIN_CHUNKS}
     """
-    # apply overrides to env (runtime only)
     if isinstance(faiss_overrides, dict):
         for k, v in faiss_overrides.items():
             os.environ[str(k)] = str(v)
 
-    # gates after overrides
     pq_min_gate = int(
         os.getenv("FAISS_PQ_MIN_CHUNKS", str(FAISS_PQ_MIN_CHUNKS_DEFAULT))
     )
@@ -486,7 +616,6 @@ def build_index(
     total = len(files_now)
     print(f"[ingest] files found={total}")
 
-    # detect deletions
     rel_now = set(_rel(p) for p in files_now)
     rel_old = set(manifest["files"].keys())
     deleted = list(rel_old - rel_now)
@@ -495,7 +624,6 @@ def build_index(
     for relp in deleted:
         manifest["files"].pop(relp, None)
 
-    # init embedder
     device_kwargs = _pick_device_kwargs()
     model = SentenceTransformer(EMBED_MODEL_NAME, **device_kwargs)
 
@@ -553,7 +681,6 @@ def build_index(
 
     _save_manifest(manifest)
 
-    # no data → clear store artifacts
     if len(all_embs) == 0:
         for f in ["faiss.index", "meta.pkl", "faiss_params.json"]:
             p = STORE_DIR / f
@@ -574,7 +701,6 @@ def build_index(
             "cleared": True,
         }
 
-    # global concat + dedup (MinHash)
     emb_all = np.concatenate(all_embs, axis=0)
     chunks_all = list(all_chunks)
     metas_all = list(all_metas)
@@ -593,17 +719,35 @@ def build_index(
         f"[build] post-dedup: chunks={len(chunks_all)} kept={len(chunks_all)} dim={emb_all.shape[1]}"
     )
 
-    # merge dedup stats
+    # Filter out front-matter sebelum index FAISS (kalau mau).
+    if metas_all:
+        keep_mask = []
+        dropped_fm = 0
+        for m in metas_all:
+            is_fm = bool(m.get("is_front_matter"))
+            if is_fm:
+                keep_mask.append(False)
+                dropped_fm += 1
+            else:
+                keep_mask.append(True)
+        keep_mask = np.asarray(keep_mask, dtype=bool)
+        if not keep_mask.all():
+            before = len(chunks_all)
+            emb_all = emb_all[keep_mask]
+            chunks_all = [c for i, c in enumerate(chunks_all) if keep_mask[i]]
+            metas_all = [m for i, m in enumerate(metas_all) if keep_mask[i]]
+            print(
+                f"[build] filtered front-matter: removed={dropped_fm} kept={len(chunks_all)} from={before}"
+            )
+
     dedup_by_file = dd_stats.get("dedup_skipped_by_file", {})
     for it in per_file:
         it["dedup_skipped"] = int(dedup_by_file.get(it["path"], 0))
 
-    # write meta.pkl
     with open(STORE_DIR / "meta.pkl", "wb") as f:
         pickle.dump({"metas": metas_all, "chunks": chunks_all}, f)
     print(f"[store] wrote meta.pkl → {STORE_DIR / 'meta.pkl'}")
 
-    # if FAISS not available → skip index
     if not HAVE_FAISS:
         params = {
             "type_requested": os.getenv("FAISS_TYPE", "auto"),
@@ -628,7 +772,6 @@ def build_index(
             **dd_stats,
         }
 
-    # ---- Build FAISS (with auto clamp + optional GPU) ----
     dim = emb_all.shape[1]
     n_total = len(chunks_all)
     type_req = (os.getenv("FAISS_TYPE", "auto") or "auto").lower()
@@ -648,13 +791,12 @@ def build_index(
         if n <= 0:
             return max(1, int(desired))
         hard = min(int(desired), int(n))
-        soft = max(1, int(n // 39))  # ~rule-of-thumb samples per centroid
+        soft = max(1, int(n // 39))
         return hard if n >= 200000 else max(1, min(hard, soft))
 
     def clamp_nprobe(desired: int, nlist_eff: int) -> int:
         return max(1, min(int(desired), max(1, int(nlist_eff))))
 
-    # Auto choose type if requested
     if type_req == "auto":
         if n_total < 8000:
             type_use = "flat"
@@ -670,17 +812,14 @@ def build_index(
         if type_use == "hnsw":
             M = int(os.getenv("HNSW_M", "32"))
             efC = int(os.getenv("HNSW_EFCONSTRUCT", "200"))
-            index = faiss.IndexHNSWFlat(
-                dim, M, faiss.METRIC_INNER_PRODUCT
-            )  # type: ignore
-            index.hnsw.efConstruction = efC  # type: ignore
+            index = faiss.IndexHNSWFlat(dim, M, faiss.METRIC_INNER_PRODUCT)
+            index.hnsw.efConstruction = efC
             index.add(emb_all)
             params.update({"type_final": "hnsw", "M": M, "efConstruction": efC})
 
         elif type_use in ("ivf", "ivf_flat"):
-            # gate IVF (kecuali kamu memaksa)
             if not force_type and n_total < ivf_min_gate:
-                index = faiss.IndexFlatIP(dim)  # type: ignore
+                index = faiss.IndexFlatIP(dim)
                 index.add(emb_all)
                 params.update(
                     {
@@ -695,10 +834,10 @@ def build_index(
                     int(os.getenv("IVF_NPROBE", os.getenv("IVFPQ_NPROBE", "32"))),
                     nlist_eff,
                 )
-                quant = faiss.IndexFlatIP(dim)  # type: ignore
+                quant = faiss.IndexFlatIP(dim)
                 index = faiss.IndexIVFFlat(
                     quant, dim, nlist_eff, faiss.METRIC_INNER_PRODUCT
-                )  # type: ignore
+                )
                 if not index.is_trained:
                     print(f"[faiss] training IVF with n_total={n_total}")
                     index.train(emb_all)
@@ -708,9 +847,8 @@ def build_index(
                 )
 
         elif type_use == "ivf_pq":
-            # gate PQ (baca FAISS_PQ_MIN_CHUNKS)
             if not force_type and n_total < pq_min_gate:
-                index = faiss.IndexFlatIP(dim)  # type: ignore
+                index = faiss.IndexFlatIP(dim)
                 index.add(emb_all)
                 params.update(
                     {
@@ -727,10 +865,10 @@ def build_index(
                 )
                 m = int(os.getenv("IVFPQ_M", "64"))
                 nbits = int(os.getenv("IVFPQ_BITS", "8"))
-                quant = faiss.IndexFlatIP(dim)  # type: ignore
+                quant = faiss.IndexFlatIP(dim)
                 index = faiss.IndexIVFPQ(
                     quant, dim, nlist_eff, m, nbits, faiss.METRIC_INNER_PRODUCT
-                )  # type: ignore
+                )
                 if not index.is_trained:
                     print(f"[faiss] training IVFPQ with n_total={n_total}")
                     index.train(emb_all)
@@ -746,31 +884,29 @@ def build_index(
                 )
 
         else:
-            index = faiss.IndexFlatIP(dim)  # type: ignore
+            index = faiss.IndexFlatIP(dim)
             index.add(emb_all)
             params.update({"type_final": "flat"})
 
-        # optional GPU build
         use_gpu_build = os.getenv("FAISS_USE_GPU", "0") == "1"
         dev_id = int(os.getenv("FAISS_DEVICE", "0"))
         if use_gpu_build and HAVE_FAISS_GPU and index is not None:
             try:
-                res = StandardGpuResources()  # type: ignore
+                res = StandardGpuResources()
                 print(f"[faiss] moving index to GPU device={dev_id} for build/add")
-                index = index_cpu_to_gpu(res, dev_id, index)  # type: ignore
+                index = index_cpu_to_gpu(res, dev_id, index)
                 params["gpu_build"] = {"device": dev_id}
             except Exception as ge:
                 print(f"[faiss][gpu] build transfer failed → stay CPU: {ge}")
 
     except Exception as build_e:
         print(f"[faiss] build error, fallback to FLAT. reason={build_e}")
-        index = faiss.IndexFlatIP(dim)  # type: ignore
+        index = faiss.IndexFlatIP(dim)
         index.add(emb_all)
         params.update(
             {"type_final": "flat", "reason": f"fallback(flat; build_error={build_e})"}
         )
 
-    # ---- write index (always CPU, atomic) ----
     index_path = STORE_DIR / "faiss.index"
     print(
         json.dumps(
@@ -786,11 +922,11 @@ def build_index(
         )
     )
     try:
-        _atomic_write_index(index, index_path)  # converts GPU->CPU internally
+        _atomic_write_index(index, index_path)
     except Exception as e:
         print(f"[faiss] write_index error → final FLAT fallback: {e}")
         try:
-            idx_flat = faiss.IndexFlatIP(dim)  # type: ignore
+            idx_flat = faiss.IndexFlatIP(dim)
             idx_flat.add(emb_all)
             params.update(
                 {"type_final": "flat", "reason": f"fallback(flat; write_error={e})"}
@@ -803,7 +939,6 @@ def build_index(
                 f"Check STORE_DIR permissions or other processes using the file."
             )
 
-    # write params
     (STORE_DIR / "faiss_params.json").write_text(
         json.dumps(params, ensure_ascii=False, indent=2), encoding="utf-8"
     )

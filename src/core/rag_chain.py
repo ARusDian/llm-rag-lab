@@ -151,7 +151,7 @@ def _encode_texts(
                 j = min(len(texts), i + bs)
                 chunk = texts[i:j]
                 if HAVE_TORCH and device == "cuda" and dtype == torch.float16:
-                    with torch.inference_mode(), torch.cuda.amp.autocast():
+                    with torch.inference_mode(), torch.amp.autocast("cuda"):
                         vec = model.encode(
                             chunk,
                             batch_size=bs,

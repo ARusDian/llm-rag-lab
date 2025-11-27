@@ -11,12 +11,12 @@ import datetime as dt
 import pandas as pd
 import streamlit as st
 
-from src.core.ingest.pipeline import (
+from src.core.ingest import (
     build_index,
     clear_cache,
-    _load_manifest,
-    _save_manifest,
-    _rel,
+    load_manifest,
+    save_manifest,
+    rel_path,
 )
 
 from src.core.rag import reload_index
@@ -33,14 +33,14 @@ def _mark_file_for_rebuild(path: Path) -> None:
 
     That forces re-embedding only this file (others can reuse cached embeddings).
     """
-    manifest = _load_manifest()
+    manifest = load_manifest()
     files = manifest.get("files") or {}
-    relp = _rel(path)
+    relp = rel_path(path)
 
     if relp in files:
         files.pop(relp, None)
         manifest["files"] = files
-        _save_manifest(manifest)
+        save_manifest(manifest)
         print(f"[docs] mark_for_rebuild: {relp}")
     else:
         print(f"[docs] mark_for_rebuild: {relp} not in manifest (already new?)")

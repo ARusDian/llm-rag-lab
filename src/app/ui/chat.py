@@ -8,7 +8,7 @@ from typing import List, Dict, Any
 import streamlit as st
 
 from src.core.rag import answer as rag_answer
-from src.core.rag import _prompt_with_ctx, _prompt_no_ctx
+from src.core.rag import prompt_with_ctx, prompt_no_ctx
 from src.core.llm.ollama import chat_stream
 
 
@@ -113,7 +113,7 @@ def render_chat_tab(
                 sources, finals = [], []
 
             # build prompt for Ollama chat_stream
-            msgs = _prompt_with_ctx(q, finals) if finals else _prompt_no_ctx(q)
+            msgs = prompt_with_ctx(q, finals) if finals else prompt_no_ctx(q)
 
             try:
                 for delta in chat_stream(msgs):

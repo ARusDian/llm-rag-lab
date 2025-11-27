@@ -1,90 +1,123 @@
-# src/core/loaders.py
+"""Helpers for loading and extracting text from local documents.
+
+This module provides:
+
+- Plain text + Markdown loaders
+- PDF text extraction using:
+  - PyMuPDF (fitz)
+  - pypdf
+  - pdf2image + Tesseract OCR
+  - `pdftotext` CLI (fallback)
+- Simple character-based text chunking
+"""
+
+from __future__ import annotations
+
 from pathlib import Path
-import re, subprocess
-from typing import List, Tuple, Optional
+from typing import List, Tuple
+import re
+import subprocess
 
-
-def _clean(t: str) -> str:
-    return re.sub(r"\s+", " ", (t or "")).strip()
-
-
-def read_text_file(path: Path) -> str:
-    return _clean(path.read_text(encoding="utf-8", errors="ignore"))
-
-
-def simple_markdown_loader(path: Path) -> str:
-    return read_text_file(path)
-
-
-# fitz
-try:
-    import fitz
-
-    HAVE_FITZ = True
-except Exception:
-    fitz = None
-    HAVE_FITZ = False
-
-# pypdf
-try:
-    from pypdf import PdfReader
-except Exception:
-    PdfReader = None
-
+import fitz
+from pypdf import PdfReader
 from pdf2image import convert_from_path
 from PIL import Image
 import pytesseract
 
 
+def _clean(text: str) -> str:
+    """Normalize whitespace in *text* and strip leading/trailing spaces."""
+    return re.sub(r"\s+", " ", (text or "")).strip()
+
+
+def read_text_file(path: Path) -> str:
+    """Read a plain text file and normalize whitespace."""
+    return _clean(path.read_text(encoding="utf-8", errors="ignore"))
+
+
+def simple_markdown_loader(path: Path) -> str:
+    """Read a Markdown file as plain text (no special parsing for now)."""
+    return read_text_file(path)
+
+
 def pdf_pages_fitz(path: Path) -> List[str]:
-    if not HAVE_FITZ:
-        return []
+    """Extract per-page text from a PDF using PyMuPDF (fitz).
+
+    Returns:
+        List of cleaned page texts. Empty list if anything fails.
+    """
     try:
         doc = fitz.open(str(path))
-        out = []
-        for p in doc:
-            try:
-                out.append(_clean(p.get_text("text") or ""))
-            except Exception:
-                out.append("")
-        return out
-    except Exception:
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        print(f"[loaders] fitz.open failed for {path}: {exc}")
         return []
+
+    pages: List[str] = []
+    for page in doc:
+        try:
+            pages.append(_clean(page.get_text("text") or ""))
+        except Exception:  # pylint: disable=broad-exception-caught
+            pages.append("")
+    return pages
 
 
 def pdf_pages_pypdf(path: Path) -> List[str]:
-    if PdfReader is None:
-        return []
+    """Extract per-page text from a PDF using pypdf.
+
+    Returns:
+        List of cleaned page texts. Empty list if anything fails.
+    """
     try:
         reader = PdfReader(str(path))
-    except Exception:
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        print(f"[loaders] PdfReader failed for {path}: {exc}")
         return []
-    pages = []
-    for p in reader.pages:
+
+    pages: List[str] = []
+    for page in reader.pages:
         try:
-            pages.append(_clean(p.extract_text() or ""))
-        except Exception:
+            pages.append(_clean(page.extract_text() or ""))
+        except Exception:  # pylint: disable=broad-exception-caught
             pages.append("")
     return pages
 
 
 def pdf_pages_ocr(path: Path, dpi: int = 300, lang: str = "eng+ind") -> List[str]:
+    """Extract per-page text from a PDF using OCR (pdf2image + Tesseract).
+
+    Args:
+        path: Path to the PDF.
+        dpi: DPI for rasterization.
+        lang: Tesseract language string, e.g. ``"eng+ind"``.
+
+    Returns:
+        List of cleaned page texts (one per rendered page). Empty list on failure.
+    """
     try:
         images = convert_from_path(str(path), dpi=dpi)
-    except Exception:
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        print(f"[loaders] convert_from_path failed for {path}: {exc}")
         return []
-    out = []
+
+    texts: List[str] = []
     for img in images:
         try:
             if not isinstance(img, Image.Image):
                 img = Image.fromarray(img)
-            out.append(_clean(pytesseract.image_to_string(img, lang=lang) or ""))
-        except Exception:
-            out.append("")
-    return out
+            ocr_text = pytesseract.image_to_string(img, lang=lang) or ""
+            texts.append(_clean(ocr_text))
+        except Exception:  # pylint: disable=broad-exception-caught
+            texts.append("")
+    return texts
 
 
 def pdf_pages_pdftotext_cmd(path: Path) -> List[str]:
+    """Extract PDF text using the `pdftotext` CLI (single big page).
+
+    Returns:
+        Single-element list containing all text (layout-preserving),
+        or an empty list if the command fails or is unavailable.
+    """
     try:
         raw = subprocess.check_output(
             ["pdftotext", "-layout", "-enc", "UTF-8", str(path), "-"],
@@ -92,14 +125,33 @@ def pdf_pages_pdftotext_cmd(path: Path) -> List[str]:
             timeout=30,
         )
         return [_clean(raw.decode("utf-8", errors="ignore"))]
-    except Exception:
+    except (
+        subprocess.CalledProcessError,
+        FileNotFoundError,
+        subprocess.TimeoutExpired,
+    ):
         return []
 
 
 def chunk_text_chars(
-    text: str, size: int = 4000, overlap: int = 600
+    text: str,
+    size: int = 4000,
+    overlap: int = 600,
 ) -> List[Tuple[int, int, str]]:
-    chunks, n, start = [], len(text), 0
+    """Split *text* into overlapping character chunks.
+
+    Args:
+        text: Input text.
+        size: Target chunk size in characters.
+        overlap: Number of overlapping characters between consecutive chunks.
+
+    Returns:
+        List of tuples ``(char_start, char_end, chunk_text)``.
+    """
+    chunks: List[Tuple[int, int, str]] = []
+    n = len(text)
+    start = 0
+
     while start < n:
         end = min(n, start + size)
         piece = text[start:end]
@@ -107,4 +159,5 @@ def chunk_text_chars(
         if end == n:
             break
         start = max(0, end - overlap)
+
     return chunks

@@ -82,10 +82,12 @@ def render_explorer_tab(store_dir: Path, data_dir: Path) -> None:
     # ==== Build DataFrame: one row per chunk ====
     rows = []
     for idx, (meta_item, text) in enumerate(zip(metas, chunks)):
+        raw_source = meta_item.get("source", "") or ""
         rows.append(
             {
                 "idx": idx,
-                "source": meta_item.get("source", ""),
+                "source": raw_source,  # full path or original value (internal)
+                "source_name": Path(raw_source).name if raw_source else "",  # display only
                 "page": meta_item.get("page"),
                 "char_start": meta_item.get("char_start"),
                 "char_end": meta_item.get("char_end"),
@@ -108,7 +110,7 @@ def render_explorer_tab(store_dir: Path, data_dir: Path) -> None:
     # ==== Filters ====
     st.markdown("### Filters")
 
-    source_list = ["(all)"] + sorted(df["source"].unique())
+    source_list = ["(all)"] + sorted(df["source_name"].unique())
     default_src = focus_source or st.session_state.get("explorer_source")
     src_index = source_list.index(default_src) if default_src in source_list else 0
 
@@ -144,7 +146,7 @@ def render_explorer_tab(store_dir: Path, data_dir: Path) -> None:
 
     # Filter by source
     if src_filter != "(all)":
-        df_view = df_view[df_view["source"] == src_filter]
+        df_view = df_view[df_view["source_name"] == src_filter]
 
     # Filter by query
     if q_text.strip():
@@ -195,7 +197,7 @@ def render_explorer_tab(store_dir: Path, data_dir: Path) -> None:
 
     # ==== Compact table ====
     st.dataframe(
-        df_view[["idx", "source", "page", "len", "__is_focus"]],
+        df_view[["idx", "source_name", "page", "len", "__is_focus"]],
         use_container_width=True,
     )
 
@@ -205,10 +207,15 @@ def render_explorer_tab(store_dir: Path, data_dir: Path) -> None:
 
     for _, row in df_view.iterrows():
         is_focus = bool(row.get("__is_focus", False))
-        label = f"{row['idx']}. {row['source']}"
+        display_source = row["source_name"] or row["source"]
+        label = f"{row['idx']}. {display_source}"
         page = row["page"]
         if page is not None and str(page) != "nan":
-            label += f" (page {page})"
+            try:
+                page_display = int(page)
+            except (TypeError, ValueError):
+                page_display = page
+            label += f" (page {page_display})"
         if is_focus:
             label = "⭐ " + label
 
@@ -216,7 +223,7 @@ def render_explorer_tab(store_dir: Path, data_dir: Path) -> None:
             st.markdown("#### Meta")
             st.markdown(
                 f"- idx: `{row['idx']}`  \n"
-                f"- source: `{row['source']}`  \n"
+                f"- source_name: `{row['source_name']}`  \n"
                 f"- page: `{page}`  \n"
                 f"- char range: `{row['char_start']}`–`{row['char_end']}`  \n"
                 f"- length: `{row['len']} chars`  \n"
@@ -230,7 +237,7 @@ def render_explorer_tab(store_dir: Path, data_dir: Path) -> None:
             st.write(row["text"])
 
             # ==== Download original file (no preview) ====
-            raw_src = row["source"]
+            raw_src = row["source_name"]
             file_path = _resolve_file_path(raw_src, data_dir)
             if file_path is not None and file_path.exists():
                 st.markdown("---")

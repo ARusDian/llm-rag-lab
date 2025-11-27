@@ -117,14 +117,21 @@ def _render_gpu_health() -> None:
 
 
 def _render_logs_health(log_file: Path) -> None:
-    """Render summary of the rag_events.jsonl log file."""
+    """Render summary of the rag_events.jsonl log file (without exposing full path)."""
     st.markdown("### Logs (rag_events.jsonl)")
 
     info = logs_health(log_file)
-    st.write(f"- path: `{info['path']}`")
+
+    try:
+        display_path = Path(info.get("path") or log_file).name
+    except TypeError:
+        display_path = log_file.name
+
+    st.write(f"- file: `{display_path}`")
     st.write(f"- exists: `{info['exists']}`")
     if not info["exists"]:
         return
+
     st.write(f"- size: `{info['size_kb']} KB`")
     st.write(f"- num_lines: `{info['num_lines']}`")
 

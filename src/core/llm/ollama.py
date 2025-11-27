@@ -1,7 +1,12 @@
-# src/core/llm/ollama.py
+"""Ollama HTTP client: synchronous and streaming chat helpers with environment-driven settings."""
+
 from __future__ import annotations
-import os, json, requests
-from typing import List, Dict, Any, Optional, Iterator
+
+import json
+import os
+from typing import Any, Dict, Iterator, List, Optional
+
+import requests
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -9,19 +14,39 @@ load_dotenv()
 BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
 MODEL = os.getenv("OLLAMA_MODEL", "llama3.1:8b")
 
+# Timeout for all HTTP calls (seconds)
+TIMEOUT = int(os.getenv("OLLAMA_TIMEOUT_SEC", "300"))
 
-# baca opsi dasar dari env SETIAP KALI dipanggil (dinamis, sinkron dengan sidebar)
+
+# ---------------------------------------------------------------------------
+# Option utilities
+# ---------------------------------------------------------------------------
+
+
 def _base_opts() -> Dict[str, Any]:
+    """
+    Read generation options from environment variables.
+
+    These are evaluated dynamically so external UI controls can override
+    model behavior without restarting the server.
+    """
+
     def _get_int(key: str, default: int) -> int:
+        raw = os.getenv(key)
+        if raw is None:
+            return default
         try:
-            return int(os.getenv(key, default))
-        except Exception:
+            return int(raw)
+        except (TypeError, ValueError):
             return default
 
     def _get_float(key: str, default: float) -> float:
+        raw = os.getenv(key)
+        if raw is None:
+            return default
         try:
-            return float(os.getenv(key, default))
-        except Exception:
+            return float(raw)
+        except (TypeError, ValueError):
             return default
 
     return {
@@ -29,66 +54,84 @@ def _base_opts() -> Dict[str, Any]:
         "top_p": _get_float("OLLAMA_TOP_P", 0.9),
         "top_k": _get_int("OLLAMA_TOP_K", 40),
         "repeat_penalty": _get_float("OLLAMA_REPEAT_PENALTY", 1.05),
-        # perf / resource controls
+        # performance / inference settings
         "num_ctx": _get_int("OLLAMA_NUM_CTX", 4096),
         "num_predict": _get_int("OLLAMA_NUM_PREDICT", 768),
-        "num_thread": _get_int("OLLAMA_NUM_THREAD", 8),  # CPU workers
-        "num_gpu": _get_int(
-            "OLLAMA_NUM_GPU", 1
-        ),  # 0=auto in some backends, but we pass explicit
-        "num_batch": _get_int(
-            "OLLAMA_NUM_BATCH", 64
-        ),  # bigger -> faster GPU, watch VRAM
+        "num_thread": _get_int("OLLAMA_NUM_THREAD", 8),
+        "num_gpu": _get_int("OLLAMA_NUM_GPU", 1),
+        "num_batch": _get_int("OLLAMA_NUM_BATCH", 64),
     }
 
 
-TIMEOUT = int(os.getenv("OLLAMA_TIMEOUT_SEC", 300))
-
-
 def _merge_opts(override: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    opts = _base_opts()
-    if override:
-        for k, v in override.items():
-            if v is not None:
-                opts[k] = v
+    """
+    Merge environment options with user-provided overrides.
 
-    # clamp num_predict vs num_ctx agar tidak mepet limit context
+    - Values set to None are ignored.
+    - num_predict is clamped so it never exceeds context length.
+    - Types are normalized (ints → int, floats → float).
+    """
+    opts = _base_opts()
+
+    if override:
+        for key, value in override.items():
+            if value is not None:
+                opts[key] = value
+
+    # clamp num_predict to avoid exceeding the model context window
     try:
-        nc = int(opts.get("num_ctx", 2048))
-        npred = int(opts.get("num_predict", 512))
-        # sisakan margin kecil agar sampler tidak berhenti dini karena kehabisan konteks
-        max_pred = max(128, nc - 64)
-        if npred > max_pred:
+        num_ctx = int(opts.get("num_ctx", 2048))
+        num_pred = int(opts.get("num_predict", 512))
+        max_pred = max(128, num_ctx - 64)
+        if num_pred > max_pred:
             opts["num_predict"] = max_pred
-    except Exception:
+    except (TypeError, ValueError):
         pass
 
-    # pastikan tipe data benar
-    ints = ["top_k", "num_ctx", "num_predict", "num_thread", "num_gpu", "num_batch"]
-    floats = ["temperature", "top_p", "repeat_penalty"]
-    for k in ints:
-        if k in opts:
-            try:
-                opts[k] = int(opts[k])
-            except Exception:
-                pass
-    for k in floats:
-        if k in opts:
-            try:
-                opts[k] = float(opts[k])
-            except Exception:
-                pass
+    int_keys = ["top_k", "num_ctx", "num_predict", "num_thread", "num_gpu", "num_batch"]
+    float_keys = ["temperature", "top_p", "repeat_penalty"]
+
+    for key in int_keys:
+        try:
+            opts[key] = int(opts[key])
+        except (TypeError, ValueError):
+            pass
+
+    for key in float_keys:
+        try:
+            opts[key] = float(opts[key])
+        except (TypeError, ValueError):
+            pass
+
     return opts
 
 
 def _as_prompt_from_messages(messages: List[Dict[str, str]]) -> str:
-    # Format fallback untuk /api/generate
-    parts = []
-    for m in messages:
-        role = (m.get("role") or "user").upper()
-        parts.append(f"[{role}]\n{m.get('content','')}")
+    """
+    Convert chat-style messages into a prompt suitable for /api/generate.
+
+    Simple role-tagged format:
+
+        [SYSTEM]
+        ...
+        [USER]
+        ...
+        [ASSISTANT]
+
+    Returns:
+        A single large string prompt.
+    """
+    parts: List[str] = []
+    for msg in messages:
+        role = (msg.get("role") or "user").upper()
+        parts.append(f"[{role}]\n{msg.get('content', '')}")
     parts.append("[ASSISTANT]\n")
     return "\n\n".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Synchronous chat API
+# ---------------------------------------------------------------------------
 
 
 def chat(
@@ -99,18 +142,23 @@ def chat(
     max_tokens: Optional[int] = None,
     model: Optional[str] = None,
 ) -> str:
+    """
+    Execute a synchronous chat request using Ollama's /api/chat endpoint.
+
+    Falls back to /api/generate if the chat endpoint is unavailable.
+    """
     opts = _merge_opts(options)
+
     if temperature is not None:
         opts["temperature"] = float(temperature)
     if max_tokens is not None:
         opts["num_predict"] = int(max_tokens)
-        # clamp ulang setelah override
-        _ = _merge_opts(opts)
+        opts = _merge_opts(opts)
 
     use_model = model or MODEL
 
     try:
-        r = requests.post(
+        response = requests.post(
             f"{BASE_URL}/api/chat",
             json={
                 "model": use_model,
@@ -120,17 +168,20 @@ def chat(
             },
             timeout=TIMEOUT,
         )
-        if r.status_code == 404:
+        if response.status_code == 404:
             raise FileNotFoundError
-        r.raise_for_status()
-        data = r.json()
+
+        response.raise_for_status()
+        data: Dict[str, Any] = response.json()
         return (data.get("message") or {}).get("content", "") or data.get(
-            "response", ""
+            "response",
+            "",
         )
+
     except (FileNotFoundError, requests.HTTPError):
-        # Fallback ke /api/generate (beberapa model hanya expose generate)
+        # fallback: prompt-based generation
         prompt = _as_prompt_from_messages(messages)
-        rg = requests.post(
+        gen_response = requests.post(
             f"{BASE_URL}/api/generate",
             json={
                 "model": use_model,
@@ -140,8 +191,14 @@ def chat(
             },
             timeout=TIMEOUT,
         )
-        rg.raise_for_status()
-        return (rg.json() or {}).get("response", "")
+        gen_response.raise_for_status()
+        gen_data: Dict[str, Any] = gen_response.json() or {}
+        return gen_data.get("response", "")
+
+
+# ---------------------------------------------------------------------------
+# Streaming chat API
+# ---------------------------------------------------------------------------
 
 
 def chat_stream(
@@ -151,20 +208,24 @@ def chat_stream(
     temperature: Optional[float] = None,
     max_tokens: Optional[int] = None,
     model: Optional[str] = None,
-) -> Iterator[str]:
+) -> Iterator[str]:  # pylint: disable=too-many-branches
     """
-    Stream token-by-token dari Ollama. Yield delta string.
+    Stream token deltas from Ollama.
+
+    Yields:
+        Incremental text chunks as they arrive from the server.
     """
     opts = _merge_opts(options)
+
     if temperature is not None:
         opts["temperature"] = float(temperature)
     if max_tokens is not None:
         opts["num_predict"] = int(max_tokens)
-        _ = _merge_opts(opts)  # clamp lagi
+        opts = _merge_opts(opts)
 
     use_model = model or MODEL
 
-    # Coba /api/chat (stream)
+    # Attempt primary streaming endpoint
     try:
         with requests.post(
             f"{BASE_URL}/api/chat",
@@ -176,53 +237,72 @@ def chat_stream(
             },
             stream=True,
             timeout=TIMEOUT,
-        ) as r:
-            if r.status_code == 404:
+        ) as response:
+            if response.status_code == 404:
                 raise FileNotFoundError
-            r.raise_for_status()
-            for line in r.iter_lines(decode_unicode=True):
+            response.raise_for_status()
+
+            for line in response.iter_lines(decode_unicode=True):
                 if not line:
                     continue
                 try:
                     obj = json.loads(line)
-                except Exception:
+                except json.JSONDecodeError:
                     continue
+
                 if obj.get("done"):
                     break
+
                 delta = (obj.get("message") or {}).get("content", "")
                 if delta:
                     yield delta
-            return
-    except (FileNotFoundError, requests.HTTPError):
-        pass
 
-    # Fallback /api/generate (stream)
+            return  # end early if chat endpoint worked
+
+    except (FileNotFoundError, requests.HTTPError):
+        pass  # try fallback mode
+
+    # Fallback streaming: /api/generate
     prompt = _as_prompt_from_messages(messages)
+
     with requests.post(
         f"{BASE_URL}/api/generate",
-        json={"model": use_model, "prompt": prompt, "stream": True, "options": opts},
+        json={
+            "model": use_model,
+            "prompt": prompt,
+            "stream": True,
+            "options": opts,
+        },
         stream=True,
         timeout=TIMEOUT,
-    ) as rg:
-        rg.raise_for_status()
-        for line in rg.iter_lines(decode_unicode=True):
+    ) as gen_response:
+        gen_response.raise_for_status()
+
+        for line in gen_response.iter_lines(decode_unicode=True):
             if not line:
                 continue
             try:
                 obj = json.loads(line)
-            except Exception:
+            except json.JSONDecodeError:
                 continue
+
             if obj.get("done"):
                 break
+
             delta = obj.get("response", "")
             if delta:
                 yield delta
 
 
-# Util untuk dipakai UI (menampilkan opsi runtime saat ini)
+# ---------------------------------------------------------------------------
+# Diagnostics
+# ---------------------------------------------------------------------------
+
+
 def current_ollama_options() -> Dict[str, Any]:
     """
-    Kembalikan dict opsi yang akan dipakai kalau `chat()` dipanggil sekarang.
-    Baca langsung dari env agar selalu sinkron dengan sidebar.
+    Return the options that would be used if chat() were called now.
+
+    Useful for UI inspection, logging, or debugging.
     """
     return _base_opts()

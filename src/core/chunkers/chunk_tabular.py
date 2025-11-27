@@ -1,124 +1,158 @@
-# src/core/chunkers/chunk_tabular.py
+"""Chunker for tabular or table-like documents (CSV-like text from PDFs or logs).
+
+This chunker is used when the document is classified as "table", such as:
+- CSV / TSV files
+- Plain-text tables extracted from PDFs
+- Blocks of text that look like columns
+
+Strategy:
+    1. Join all pages into a single table-like text.
+    2. Detect table rows by splitting on newlines.
+    3. Group rows into chunks of a reasonable size.
+    4. Build metadata using the shared `build_chunk_metadata` helper.
+
+This chunker intentionally avoids semantic chunking because table-like data
+does not follow paragraph structure.
+"""
+
 from __future__ import annotations
 
 from pathlib import Path
-from typing import List, Dict, Any, Tuple
-import os
+from typing import List, Tuple, Dict, Any
 
-# param bisa di-tune via ENV
-TABLE_MAX_CHARS = int(os.getenv("TABLE_MAX_CHARS", "2000"))
-TABLE_MAX_ROWS_PER_CHUNK = int(os.getenv("TABLE_MAX_ROWS_PER_CHUNK", "80"))
-TABLE_MIN_ROWS = int(os.getenv("TABLE_MIN_ROWS", "5"))
-TABLE_MIN_CHARS = int(os.getenv("TABLE_MIN_CHARS", "120"))
+from .chunk_utils import build_chunk_metadata, join_pages, infer_page_for_span
 
 
-def _prepare_lines(pages: List[str]) -> List[str]:
+def _split_rows(full_text: str) -> List[str]:
+    """Split the table text into rows, removing empty ones."""
+    rows = []
+    for line in full_text.splitlines():
+        cleaned = line.strip()
+        if cleaned:
+            rows.append(cleaned)
+    return rows
+
+
+def _group_rows_into_chunks(
+    rows: List[str],
+    max_chars: int,
+) -> List[Dict[str, Any]]:
     """
-    Gabungkan semua 'page' (untuk CSV/Excel biasanya cuma 1)
-    dan buang baris kosong di awal/akhir.
+    Group table rows into chunks.
+
+    We accumulate rows until we exceed `max_chars`, then start a new chunk.
+    This is a char-based chunker (not semantic).
     """
-    full = "\n".join(pages)
-    lines = [ln for ln in full.splitlines() if ln.strip() != ""]
-    return lines
+    chunks: List[Dict[str, Any]] = []
+
+    cur_rows: List[str] = []
+    cur_len = 0
+    cur_start_char = 0  # synthetic character offset
+    cursor = 0
+
+    for row in rows:
+        row_len = len(row) + 1  # include newline
+
+        if cur_rows and cur_len + row_len > max_chars:
+            # Emit current chunk
+            text = "\n".join(cur_rows)
+            chunks.append(
+                {
+                    "text": text,
+                    "start": cur_start_char,
+                    "end": cur_start_char + cur_len,
+                }
+            )
+
+            # Start new chunk
+            cur_rows = [row]
+            cur_len = row_len
+            cur_start_char = cursor
+        else:
+            if not cur_rows:
+                cur_start_char = cursor
+            cur_rows.append(row)
+            cur_len += row_len
+
+        cursor += row_len
+
+    # Emit last chunk
+    if cur_rows:
+        text = "\n".join(cur_rows)
+        chunks.append(
+            {
+                "text": text,
+                "start": cur_start_char,
+                "end": cur_start_char + cur_len,
+            }
+        )
+
+    return chunks
 
 
 def chunk_tabular(
     path: Path,
     pages: List[str],
     max_chars: int,
-    overlap_chars: int,
+    _overlap_chars: int,  # unused but kept for function signature compatibility
 ) -> Tuple[List[str], List[Dict[str, Any]]]:
     """
-    Chunking khusus CSV / Excel yang sudah dikonversi ke teks:
-    - header = baris pertama non-kosong
-    - tiap chunk = header + N baris data (tidak melebihi max_chars)
-    - meta:
-      - doc_type = "table"
-      - page = 1 (konsep halaman nggak relevan di CSV)
+    Chunker for table-like / CSV-like documents.
+
+    Args:
+        path:
+            Source file path.
+        pages:
+            List of plain-text pages.
+        max_chars:
+            Approx maximum characters per chunk.
+        _overlap_chars:
+            (Unused) Present only for interface consistency with other chunkers.
+
+    Returns:
+        chunks: List[str]
+        metas:  List[Dict[str, Any]]
     """
-    lines = _prepare_lines(pages)
-    if not lines:
+    # 1. Join pages & retain page spans for proper metadata mapping
+    full_text, page_spans = join_pages(pages)
+
+    # 2. Split into rows
+    rows = _split_rows(full_text)
+    if not rows:
         return [], []
 
-    header = lines[0]
-    rows = lines[1:]
+    # 3. Chunk rows
+    row_chunks = _group_rows_into_chunks(rows, max_chars)
 
     chunks: List[str] = []
     metas: List[Dict[str, Any]] = []
 
-    # Precompute offset per baris supaya char_start/char_end tetap konsisten
-    all_lines = [header] + rows
-    line_offsets: List[int] = []
-    offset = 0
-    for ln in all_lines:
-        line_offsets.append(offset)
-        offset += len(ln) + 1  # +1 buat newline
+    for idx, ch in enumerate(row_chunks):
+        txt = ch["text"].strip()
+        if not txt:
+            continue
 
-    # Iterasi baris data
-    cur_rows: List[int] = []  # index di `rows`
-    cur_chars = len(header) + 1  # header selalu ikut
-    chunk_idx = 0
+        start = ch["start"]
+        end = ch["end"]
 
-    def flush_chunk():
-        nonlocal chunk_idx, cur_rows, cur_chars
-        if not cur_rows:
-            return
+        page = infer_page_for_span(page_spans, start, end)
 
-        # index baris global (0 = header)
-        first_row_idx_global = 1 + cur_rows[0]
-        last_row_idx_global = 1 + cur_rows[-1]
+        chunks.append(txt)
 
-        # hitung char_start / char_end di full_text
-        char_start = line_offsets[first_row_idx_global]
-        last_line = all_lines[last_row_idx_global]
-        char_end = line_offsets[last_row_idx_global] + len(last_line)
-
-        # build text: header + rows terpilih
-        lines_chunk = [header] + [rows[i] for i in cur_rows]
-        text = "\n".join(lines_chunk).rstrip()
-
-        # buang chunk terlalu kecil (sedikit baris & karakter)
-        if len(cur_rows) < TABLE_MIN_ROWS and len(text) < TABLE_MIN_CHARS:
-            cur_rows = []
-            cur_chars = len(header) + 1
-            return
-
-        chunks.append(text)
-        metas.append(
-            {
-                "source": str(path),
-                "page": 1,  # CSV/Excel tidak punya halaman, anggap 1
-                "char_start": char_start,
-                "char_end": char_end,
-                "n_chars": len(text),
-                "doc_type": "table",
-                "section_title": None,
-                "section_level": None,
-                "section_index": None,
-                "chunk_in_section": chunk_idx,
-            }
+        meta = build_chunk_metadata(
+            path=path,
+            char_start=start,
+            char_end=end,
+            n_chars=len(txt),
+            doc_type="table",
+            page=page,
+            section_title=None,
+            section_level=None,
+            section_index=0,
+            chunk_in_section=idx,
+            chunk_type="table_block",
         )
 
-        chunk_idx += 1
-        cur_rows = []
-        cur_chars = len(header) + 1
-
-    # Pakai TABLE_MAX_CHARS jika max_chars belum di-set
-    eff_max_chars = min(max_chars or TABLE_MAX_CHARS, TABLE_MAX_CHARS)
-
-    for idx, row in enumerate(rows):
-        row_len = len(row) + 1  # +1 newline
-
-        # Kalau nambah row ini lewat batas dan sudah ada cukup isi → flush
-        if cur_rows and (
-            cur_chars + row_len > eff_max_chars
-            or len(cur_rows) >= TABLE_MAX_ROWS_PER_CHUNK
-        ):
-            flush_chunk()
-
-        cur_rows.append(idx)
-        cur_chars += row_len
-
-    flush_chunk()
+        metas.append(meta)
 
     return chunks, metas

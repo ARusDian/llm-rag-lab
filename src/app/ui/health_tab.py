@@ -1,4 +1,5 @@
-# src/app/ui/health_tab.py
+"""System health tab: index, Ollama, GPU, and log diagnostics."""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -6,14 +7,20 @@ import json
 
 import streamlit as st
 
-from core.health import ollama_health as ollama_core_health
-from utils.index_utils import index_health
-from utils.health_utils import gpu_health, logs_health
+from src.core.health import ollama_health as ollama_core_health
+from src.app.utils.index_utils import index_health
+from src.app.utils.health_utils import gpu_health, logs_health
 
 
 def render_health_tab(store_dir: Path, log_file: Path) -> None:
     """
-    Tab Health: cek status index, Ollama, GPU, dan log.
+    Render the Health tab.
+
+    Shows:
+      - Index health
+      - Ollama API health
+      - GPU / CUDA status
+      - RAG event log summary
     """
     st.subheader("🩺 System Health")
 
@@ -33,6 +40,7 @@ def render_health_tab(store_dir: Path, log_file: Path) -> None:
 
 
 def _render_index_health(store_dir: Path) -> None:
+    """Render summary of current FAISS index and parameters."""
     st.markdown("### Index health")
 
     hc = index_health(store_dir)
@@ -50,6 +58,7 @@ def _render_index_health(store_dir: Path) -> None:
 
 
 def _render_ollama_health() -> None:
+    """Render Ollama API and model availability status."""
     st.markdown("### Ollama health")
 
     info = ollama_core_health()
@@ -70,55 +79,59 @@ def _render_ollama_health() -> None:
 
 
 def _render_gpu_health() -> None:
+    """Render GPU / CUDA status including torch and nvidia-smi info."""
     st.markdown("### GPU / CUDA")
 
-    g = gpu_health()
-    if not g.get("torch_available"):
+    g_info = gpu_health()
+    if not g_info.get("torch_available"):
         st.info("Torch not available (or failed to import).")
     else:
         st.write(
-            f"- torch_available: `{g['torch_available']}`  \n"
-            f"- cuda_available: `{g['cuda_available']}`  \n"
-            f"- device_count: `{g['device_count']}`"
+            f"- torch_available: `{g_info['torch_available']}`  \n"
+            f"- cuda_available: `{g_info['cuda_available']}`  \n"
+            f"- device_count: `{g_info['device_count']}`"
         )
-        devs = g.get("devices") or []
-        for d in devs:
+        devices = g_info.get("devices") or []
+        for dev in devices:
             st.markdown(
-                f"- **cuda:{d.get('id')} — {d.get('name')}**  \n"
-                f"  total: `{d.get('memory_total_mb','?')}` MB, "
-                f"used: `{d.get('memory_used_mb','?')}` MB, "
-                f"free: `{d.get('memory_free_mb','?')}` MB"
+                f"- **cuda:{dev.get('id')} — {dev.get('name')}**  \n"
+                f"  total: `{dev.get('memory_total_mb','?')}` MB, "
+                f"used: `{dev.get('memory_used_mb','?')}` MB, "
+                f"free: `{dev.get('memory_free_mb','?')}` MB"
             )
 
-    if g.get("nvidia_smi"):
+    nvidia_entries = g_info.get("nvidia_smi") or []
+    if nvidia_entries:
         with st.expander("nvidia-smi summary"):
-            for dev in g["nvidia_smi"]:
+            for dev in nvidia_entries:
                 if "raw" in dev:
                     st.text(dev["raw"])
                 else:
                     st.markdown(
                         f"- **{dev['name']}** — total: {dev['memory_total_mb']} MB, "
-                        f"used: {dev['memory_used_mb']} MB, free: {dev['memory_free_mb']} MB"
+                        f"used: {dev['memory_used_mb']} MB, "
+                        f"free: {dev['memory_free_mb']} MB"
                     )
-    elif g.get("nvidia_smi_error"):
-        st.caption(f"nvidia-smi error: {g['nvidia_smi_error']}")
+    elif g_info.get("nvidia_smi_error"):
+        st.caption(f"nvidia-smi error: {g_info['nvidia_smi_error']}")
 
 
 def _render_logs_health(log_file: Path) -> None:
+    """Render summary of the rag_events.jsonl log file."""
     st.markdown("### Logs (rag_events.jsonl)")
 
-    h = logs_health(log_file)
-    st.write(f"- path: `{h['path']}`")
-    st.write(f"- exists: `{h['exists']}`")
-    if not h["exists"]:
+    info = logs_health(log_file)
+    st.write(f"- path: `{info['path']}`")
+    st.write(f"- exists: `{info['exists']}`")
+    if not info["exists"]:
         return
-    st.write(f"- size: `{h['size_kb']} KB`")
-    st.write(f"- num_lines: `{h['num_lines']}`")
+    st.write(f"- size: `{info['size_kb']} KB`")
+    st.write(f"- num_lines: `{info['num_lines']}`")
 
-    if h.get("error"):
-        st.error(f"Error reading log: {h['error']}")
+    if info.get("error"):
+        st.error(f"Error reading log: {info['error']}")
         return
 
-    if h.get("tail"):
+    if info.get("tail"):
         with st.expander("Tail (last ~20 lines)"):
-            st.code("\n".join(h["tail"]))
+            st.code("\n".join(info["tail"]))

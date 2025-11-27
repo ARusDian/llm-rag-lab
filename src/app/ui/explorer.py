@@ -1,9 +1,10 @@
-# src/app/ui/explorer.py
+"""Document Explorer tab for inspecting stored chunks and downloading source files."""
+
 from __future__ import annotations
 
 from pathlib import Path
 import pickle
-import json
+import re
 
 import pandas as pd
 import streamlit as st
@@ -11,52 +12,61 @@ import streamlit as st
 
 def _resolve_file_path(raw_source: str, data_dir: Path) -> Path | None:
     """
-    Coba tebak lokasi file asli dari metadata `source`.
+    Try to resolve the original file path for a given `source` metadata field.
+
+    It checks:
+      1. If the source is an absolute path and exists.
+      2. If it is relative to `data_dir`.
+      3. If only the file name exists in `data_dir`.
     """
     if not raw_source:
         return None
 
-    p = Path(raw_source)
+    p_path = Path(raw_source)
 
     # 1) absolute path
-    if p.is_absolute() and p.exists():
-        return p
+    if p_path.is_absolute() and p_path.exists():
+        return p_path
 
-    # 2) relatif terhadap data_dir
-    cand = data_dir / p
-    if cand.exists():
-        return cand
+    # 2) relative to data_dir
+    candidate = data_dir / p_path
+    if candidate.exists():
+        return candidate
 
-    # 3) hanya nama file saja
-    cand2 = data_dir / p.name
-    if cand2.exists():
-        return cand2
+    # 3) only file name
+    candidate2 = data_dir / p_path.name
+    if candidate2.exists():
+        return candidate2
 
     return None
 
 
 def render_explorer_tab(store_dir: Path, data_dir: Path) -> None:
     """
-    Document Explorer (ringan):
-    - Telusuri semua chunk dari meta.pkl
-    - Filter by file (source)
-    - Cari substring / regex
-    - Fokus chunk berdasarkan explorer_source + char_start/end
-    - Untuk file asli: hanya sediakan tombol Download, tanpa preview.
+    Render the Document Explorer tab.
+
+    Features:
+      - Browse all chunks from meta.pkl.
+      - Filter by source file.
+      - Search by substring / regex.
+      - Focus specific chunks based on explorer_source + char_start/end.
+      - Provide a download button for the original source file (no preview).
     """
+    # pylint: disable=too-many-locals,too-many-branches,too-many-statements
 
     st.subheader("📑 Document Explorer")
 
-    meta_p = store_dir / "meta.pkl"
-    if not meta_p.exists():
+    meta_path = store_dir / "meta.pkl"
+    if not meta_path.exists():
         st.info("No index yet. Rebuild index in the Documents tab.")
         return
 
     # ==== Load meta ====
     try:
-        meta = pickle.load(open(meta_p, "rb"))
-    except Exception as e:
-        st.error(f"Failed to read meta.pkl: {e}")
+        with open(meta_path, "rb") as meta_file:
+            meta = pickle.load(meta_file)
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        st.error(f"Failed to read meta.pkl: {exc}")
         return
 
     metas = meta.get("metas") or []
@@ -65,32 +75,32 @@ def render_explorer_tab(store_dir: Path, data_dir: Path) -> None:
     if not metas or not chunks or len(metas) != len(chunks):
         st.error(
             "Invalid meta.pkl — metas/chunks length mismatch.\n"
-            "Coba clear cache + manifest, lalu rebuild index."
+            "Try clearing cache + manifest, then rebuild the index."
         )
         return
 
-    # ==== Build DataFrame: 1 baris per chunk ====
+    # ==== Build DataFrame: one row per chunk ====
     rows = []
-    for i, (m, text) in enumerate(zip(metas, chunks)):
+    for idx, (meta_item, text) in enumerate(zip(metas, chunks)):
         rows.append(
             {
-                "idx": i,
-                "source": m.get("source", ""),
-                "page": m.get("page"),
-                "char_start": m.get("char_start"),
-                "char_end": m.get("char_end"),
+                "idx": idx,
+                "source": meta_item.get("source", ""),
+                "page": meta_item.get("page"),
+                "char_start": meta_item.get("char_start"),
+                "char_end": meta_item.get("char_end"),
                 "len": len(text or ""),
                 "text": text or "",
-                "doc_type": m.get("doc_type", ""),
-                "section_title": m.get("section_title", ""),
-                "section_level": m.get("section_level"),
-                "chunk_in_section": m.get("chunk_in_section"),
+                "doc_type": meta_item.get("doc_type", ""),
+                "section_title": meta_item.get("section_title", ""),
+                "section_level": meta_item.get("section_level"),
+                "chunk_in_section": meta_item.get("chunk_in_section"),
             }
         )
 
     df = pd.DataFrame(rows)
 
-    # ==== Fokus dari session_state (source + char range) ====
+    # ==== Focus from session_state (source + char range) ====
     focus_source = st.session_state.get("explorer_source")
     focus_start = st.session_state.get("explorer_char_start")
     focus_end = st.session_state.get("explorer_char_end")
@@ -102,27 +112,27 @@ def render_explorer_tab(store_dir: Path, data_dir: Path) -> None:
     default_src = focus_source or st.session_state.get("explorer_source")
     src_index = source_list.index(default_src) if default_src in source_list else 0
 
-    colA, colB, colC = st.columns([2, 2, 1])
+    col_a, col_b, col_c = st.columns([2, 2, 1])
 
-    with colA:
+    with col_a:
         src_filter = st.selectbox(
             "Source file",
             options=source_list,
             index=src_index,
         )
 
-    with colB:
-        use_q = st.checkbox(
+    with col_b:
+        use_inspect_query = st.checkbox(
             "Use Inspect tab query (if exists)",
             value=bool(st.session_state.get("inspect_query")),
         )
         q_text = st.text_input(
             "Search term (regex / substring)",
-            value=st.session_state.get("inspect_query") if use_q else "",
+            value=st.session_state.get("inspect_query") if use_inspect_query else "",
             key="explorer_query",
         )
 
-    with colC:
+    with col_c:
         only_containing = st.checkbox(
             "Only show chunks containing term",
             value=bool(q_text),
@@ -132,11 +142,11 @@ def render_explorer_tab(store_dir: Path, data_dir: Path) -> None:
     # ==== Apply filter ====
     df_view = df.copy()
 
-    # filter per source
+    # Filter by source
     if src_filter != "(all)":
         df_view = df_view[df_view["source"] == src_filter]
 
-    # filter per query
+    # Filter by query
     if q_text.strip():
         pattern = q_text.strip()
         try:
@@ -145,19 +155,17 @@ def render_explorer_tab(store_dir: Path, data_dir: Path) -> None:
                 .astype(str)
                 .str.contains(pattern, case=False, regex=True)
             ]
-        except Exception:
-            # fallback: substring
+        except re.error:
+            # fallback: treat pattern as simple substring
+            lowered = pattern.lower()
             df_view = df_view[
-                df_view["text"]
-                .astype(str)
-                .str.lower()
-                .str.contains(pattern.lower(), na=False)
+                df_view["text"].astype(str).str.lower().str.contains(lowered, na=False)
             ]
     elif only_containing:
-        # kalau ceklist tapi query kosong → no-op
+        # checkbox checked but query empty → no-op
         pass
 
-    # ==== Tandai chunk fokus berdasarkan char range (kalau ada) ====
+    # ==== Mark focus chunks based on char range (if available) ====
     df_view["__is_focus"] = False
     if (
         focus_source
@@ -169,16 +177,16 @@ def render_explorer_tab(store_dir: Path, data_dir: Path) -> None:
         def _overlaps(row):
             if row["source"] != focus_source:
                 return False
-            cs = row["char_start"]
-            ce = row["char_end"]
-            if cs is None or ce is None:
+            cs_val = row["char_start"]
+            ce_val = row["char_end"]
+            if cs_val is None or ce_val is None:
                 return False
-            # overlap interval [cs, ce) dengan [focus_start, focus_end)
-            return not (ce <= focus_start or cs >= focus_end)
+            # overlap interval [cs_val, ce_val) with [focus_start, focus_end)
+            return not (ce_val <= focus_start or cs_val >= focus_end)
 
         df_view["__is_focus"] = df_view.apply(_overlaps, axis=1)
 
-        # taruh focus rows di paling atas
+        # move focus rows to the top
         focus_rows = df_view[df_view["__is_focus"]]
         other_rows = df_view[~df_view["__is_focus"]]
         df_view = pd.concat([focus_rows, other_rows], ignore_index=True)
@@ -221,13 +229,13 @@ def render_explorer_tab(store_dir: Path, data_dir: Path) -> None:
             st.markdown("#### Chunk text")
             st.write(row["text"])
 
-            # ==== Download file asli (tanpa preview) ====
+            # ==== Download original file (no preview) ====
             raw_src = row["source"]
             file_path = _resolve_file_path(raw_src, data_dir)
             if file_path is not None and file_path.exists():
                 st.markdown("---")
-                with open(file_path, "rb") as f:
-                    data = f.read()
+                with open(file_path, "rb") as src_file:
+                    data = src_file.read()
                 st.download_button(
                     "Download source file",
                     data=data,
@@ -238,18 +246,25 @@ def render_explorer_tab(store_dir: Path, data_dir: Path) -> None:
             else:
                 if raw_src:
                     st.caption(
-                        f"(Could not resolve original file for source: `{raw_src}` "
-                        f"in the current document library.)"
+                        "(Could not resolve original file for source: "
+                        f"`{raw_src}` in the current document library.)"
                     )
 
     # ==== Export filtered chunks ====
     st.markdown("---")
     if st.button("⬇ Export filtered chunks to JSON"):
+        json_bytes = (
+            df_view.drop(columns=["__is_focus"])
+            .to_json(
+                orient="records",
+                indent=2,
+                force_ascii=False,
+            )
+            .encode("utf-8")
+        )
         st.download_button(
             "Download JSON",
-            data=df_view.drop(columns=["__is_focus"]).to_json(
-                orient="records", indent=2, force_ascii=False
-            ),
+            data=json_bytes,
             file_name="chunks_filtered.json",
             mime="application/json",
         )

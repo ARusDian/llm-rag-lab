@@ -1,12 +1,15 @@
-# src/app/ui/chat.py
+"""Chat tab UI for the RAG Lab application."""
+
 from __future__ import annotations
 
 from pathlib import Path
+from typing import List, Dict, Any
+
 import streamlit as st
 
-from core.rag_chain import answer as rag_answer
-from core.rag_chain import _prompt_with_ctx, _prompt_no_ctx
-from core.llm.ollama import chat_stream
+from src.core.rag import answer as rag_answer
+from src.core.rag import _prompt_with_ctx, _prompt_no_ctx
+from src.core.llm.ollama import chat_stream
 
 
 def render_chat_tab(
@@ -18,12 +21,15 @@ def render_chat_tab(
     use_mmr: bool,
 ) -> None:
     """
-    Render isi tab Chat.
-    Dipanggil dari app.py di dalam `with tab_chat: ...`.
+    Render the Chat tab contents.
+
+    Called from app.py inside: `with tab_chat: ...`.
     """
+    # pylint: disable=too-many-locals,too-many-branches,too-many-statements
+
     st.subheader("Chat")
 
-    # --- state untuk streaming ---
+    # --- state for streaming ---
     if "stop_stream" not in st.session_state:
         st.session_state["stop_stream"] = False
     if "streaming" not in st.session_state:
@@ -31,10 +37,10 @@ def render_chat_tab(
     if "stream_text" not in st.session_state:
         st.session_state["stream_text"] = ""
 
-    def _set_stop():
+    def _set_stop() -> None:
         st.session_state["stop_stream"] = True
 
-    # --- input & tombol ---
+    # --- input & buttons ---
     q = st.text_input(
         "Ask something about your documents:",
         "What is the main summary of the documents?",
@@ -46,15 +52,16 @@ def render_chat_tab(
     with c2:
         ask_stream = st.button("Ask (streaming)")
 
-    # --- warning kalau index belum ada ---
+    # --- warn if index is missing ---
     meta_file = store_dir / "meta.pkl"
     if (ask_click or ask_stream) and (not meta_file.exists()):
         st.info(
-            "No `meta.pkl` found. Go to **Documents** → **Rebuild Index** after uploading documents. "
-            "Without an index, LLM-only mode can still answer but without grounded sources."
+            "No `meta.pkl` found. Go to **Documents** → **Rebuild Index** after "
+            "uploading documents. Without an index, LLM-only mode can still answer "
+            "but without grounded sources."
         )
 
-    # ===================== MODE NON-STREAM =====================
+    # ===================== NON-STREAM MODE =====================
     if ask_click:
         with st.spinner("Generating answer..."):
             res = rag_answer(
@@ -64,7 +71,7 @@ def render_chat_tab(
                 use_hybrid=use_hybrid,
                 use_mmr=use_mmr,
             )
-            # normalisasi hasil (answer mengembalikan beberapa varian tuple)
+            # normalize result (answer may return different tuple variants)
             if isinstance(res, tuple) and len(res) >= 3:
                 output, sources, _ = res
             elif isinstance(res, tuple) and len(res) == 2:
@@ -78,9 +85,9 @@ def render_chat_tab(
         st.markdown("### Sources")
         _render_sources(sources, key_prefix="chat_")
 
-    # ===================== MODE STREAM =====================
+    # ===================== STREAM MODE =====================
     if ask_stream:
-        # trigger streaming di rerender berikutnya
+        # trigger streaming on the next rerun
         st.session_state["stop_stream"] = False
         st.session_state["streaming"] = True
         st.session_state["stream_text"] = ""
@@ -92,7 +99,7 @@ def render_chat_tab(
             st.button("⏹ Stop", on_click=_set_stop)
 
         with st.spinner("Streaming answer..."):
-            # ambil dulu context & sources via RAG biasa
+            # first, get context & sources via normal RAG
             res = rag_answer(
                 q,
                 top_k=top_k,
@@ -105,7 +112,7 @@ def render_chat_tab(
             else:
                 sources, finals = [], []
 
-            # build prompt untuk Ollama chat_stream
+            # build prompt for Ollama chat_stream
             msgs = _prompt_with_ctx(q, finals) if finals else _prompt_no_ctx(q)
 
             try:
@@ -121,29 +128,33 @@ def render_chat_tab(
         _render_sources(sources, key_prefix="chat_stream_")
 
 
-def _render_sources(sources, key_prefix: str = "chat_") -> None:
+def _render_sources(
+    sources: List[Dict[str, Any]],
+    key_prefix: str = "chat_",
+) -> None:
     """
-    Render daftar sumber + tombol 'Open in Explorer'.
-    key_prefix dibedakan supaya widget key tidak tabrakan
-    antara mode normal vs streaming.
+    Render the list of sources plus an 'Open in Explorer' button.
+
+    key_prefix is separated so widget keys do not collide
+    between normal and streaming modes.
     """
     if not sources:
-        st.info("No relevant sources (likely LLM-only answer).")
+        st.info("No relevant sources (likely an LLM-only answer).")
         return
 
-    for i, s in enumerate(sources):
+    for i, src in enumerate(sources):
         badge_parts = []
-        dt = s.get("doc_type")
-        if dt:
-            badge_parts.append(str(dt))
-        stitle = s.get("section_title")
-        if stitle:
-            badge_parts.append(str(stitle))
+        doc_type = src.get("doc_type")
+        if doc_type:
+            badge_parts.append(str(doc_type))
+        section_title = src.get("section_title")
+        if section_title:
+            badge_parts.append(str(section_title))
         badge = f"  [{' | '.join(badge_parts)}]" if badge_parts else ""
 
         st.markdown(
-            f"- **{s.get('source','')}**{badge}  \n"
-            f"  *score={s.get('score',0.0):.3f}*"
+            f"- **{src.get('source', '')}**{badge}  \n"
+            f"  *score={src.get('score', 0.0):.3f}*"
         )
 
         if st.button(
@@ -152,13 +163,14 @@ def _render_sources(sources, key_prefix: str = "chat_") -> None:
             help="Open this source in the Explorer tab with filters pre-set.",
         ):
             raw_file = (
-                s.get("file")
-                or s.get("source")
-                or (s.get("source", "").split(":")[0])
+                src.get("file")
+                or src.get("source")
+                or (src.get("source", "").split(":")[0])
             )
             st.session_state["explorer_source"] = raw_file
-            st.session_state["explorer_char_start"] = s.get("char_start")
-            st.session_state["explorer_char_end"] = s.get("char_end")
+            st.session_state["explorer_char_start"] = src.get("char_start")
+            st.session_state["explorer_char_end"] = src.get("char_end")
             st.toast(
-                "Explorer filters updated for this source. Switch to the Explorer tab."
+                "Explorer filters updated for this source. "
+                "Switch to the Explorer tab."
             )

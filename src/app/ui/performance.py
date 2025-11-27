@@ -1,24 +1,31 @@
-# src/app/ui/perf.py
+"""Performance dashboard tab for analyzing RAG latency and event logs."""
+
 from __future__ import annotations
 
 from pathlib import Path
 import streamlit as st
 
-from utils.health_utils import load_perf_df
+from src.app.utils.health_utils import load_perf_df
 
 
 def render_performance_tab(log_file: Path) -> None:
     """
-    Performance tab:
-    Membaca rag_events.jsonl dan memberikan visualisasi performa RAG
-    (retrieval, reranking, LLM time), plus export.
+    Render the RAG Performance Dashboard.
+
+    Features:
+        - Load and filter events from rag_events.jsonl
+        - Display timing metrics (retrieval, reranking, LLM)
+        - Plot time series
+        - Export filtered rows
     """
+    # pylint: disable=too-many-locals
+
     st.subheader("⚡ RAG Performance Dashboard")
 
     # ==== Load Data ====
-    df, msg = load_perf_df(log_file)
+    df, message = load_perf_df(log_file)
     if df is None:
-        st.info(msg or "No performance data yet.")
+        st.info(message or "No performance data yet.")
         return
 
     st.caption(f"Total logged answers: {len(df)}")
@@ -43,7 +50,7 @@ def render_performance_tab(log_file: Path) -> None:
         )
 
     with col_f3:
-        idx_type_sel = st.multiselect(
+        index_type_sel = st.multiselect(
             "Index type",
             options=sorted(df["index_type"].dropna().unique().tolist()),
             default=sorted(df["index_type"].dropna().unique().tolist()),
@@ -53,7 +60,7 @@ def render_performance_tab(log_file: Path) -> None:
     mask = (
         df["event"].isin(event_sel)
         & df["intent"].isin(intent_sel)
-        & df["index_type"].isin(idx_type_sel)
+        & df["index_type"].isin(index_type_sel)
     )
     dfv = df[mask].copy()
 

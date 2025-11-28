@@ -1,0 +1,74 @@
+# -------------------------
+# Python cache & artifacts
+# -------------------------
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Virtual environments
+.venv/
+env/
+venv/
+ENV/
+
+# -------------------------
+# IDE / editor folders
+# -------------------------
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# -------------------------
+# OS / system junk
+# -------------------------
+.DS_Store
+Thumbs.db
+
+# -------------------------
+# Git & version control
+# -------------------------
+.git/
+.gitignore
+
+# -------------------------
+# Data and caches (mounted as volumes at runtime)
+# These should NOT be baked into the Docker image.
+# -------------------------
+data/
+store/
+logs/
+
+# If you want to bundle sample data, comment these out.
+# Otherwise, volume mounts will provide local data.
+
+# -------------------------
+# Large artifacts from PDF/processing
+# -------------------------
+data/processed/
+proc/
+tmp/
+temp/
+
+# -------------------------
+# Model files
+# (Ollama models stored in volume, not in the app container)
+# -------------------------
+models/
+*.bin
+*.pt
+*.safetensors
+
+# -------------------------
+# Build / dist
+# -------------------------
+build/
+dist/
+*.egg-info/
+
+*.pdf
+*.docx
+*.png
+*.jpg
+*.jpeg

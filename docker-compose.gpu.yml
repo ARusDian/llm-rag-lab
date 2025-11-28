@@ -1,0 +1,10 @@
+# docker-compose.gpu.yml (override with GPU)
+services:
+  ollama:
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: ["gpu"]

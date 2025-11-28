@@ -1,17 +1,21 @@
-streamlit>=1.36.0
-sentence-transformers>=3.0.0
-faiss-cpu>=1.8.0
-python-dotenv>=1.0.1
-pydantic>=2.7
-numpy>=1.26
-pandas>=2.2
-tqdm>=4.66
-rank-bm25>=0.2.2
-requests>=2.32
+streamlit==1.42.2
+sentence-transformers==4.1.0
+python-dotenv==1.0.0
+pydantic==2.10.4
+numpy==1.26.4
+pandas==1.5.3
+tqdm==4.67.1
+rank-bm25==0.2.2
+requests==2.32.5
+stopwordsiso==0.6.1
+
+# Vector search (CPU default)
+faiss-cpu==1.7.4  # safe modern CPU version (not in your freeze but needed)
+
 # Loaders & OCR
-pypdf>=5.0.0
-docx2txt>=0.8
-pymupdf>=1.24.9
-pillow>=10.4.0
-pdf2image>=1.17.0
-pytesseract>=0.3.13
+pypdf==6.1.3
+docx2txt==0.9
+PyMuPDF==1.26.6
+pillow==11.0.0
+pdf2image==1.17.0
+pytesseract==0.3.13

@@ -1,0 +1,46 @@
+version: "3.9"
+
+services:
+  ollama:
+    image: ollama/ollama:latest
+    container_name: ollama
+    restart: unless-stopped
+    ports:
+      - "11434:11434"
+    volumes:
+      # Persist Ollama models across restarts
+      - ollama-data:/root/.ollama
+    environment:
+      # Optional: explicit host binding inside the container
+      OLLAMA_HOST: 0.0.0.0
+    entrypoint: ["/bin/sh", "-c"]
+    command: >
+      ollama serve &
+      # give the server some time to start
+      sleep 5 &&
+      echo 'Pulling default model: llama3.2:3b' &&
+      ollama pull llama3.2:3b || echo 'Model pull failed (will need manual pull).' &&
+      wait
+
+  app:
+    build: .
+    container_name: rag-lab-app
+    restart: unless-stopped
+    depends_on:
+      - ollama
+    ports:
+      - "8501:8501"
+    env_file:
+      - .env
+    environment:
+      # Only this needs to be different inside Docker:
+      # in Docker network, the Ollama host is "ollama", not "localhost"
+      OLLAMA_BASE_URL: http://ollama:11434
+    volumes:
+      # Mount local folders so you can see data/index/logs on the host
+      - ./data:/app/data
+      - ./store:/app/store
+      - ./logs:/app/logs
+
+volumes:
+  ollama-data:

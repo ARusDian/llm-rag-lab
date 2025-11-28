@@ -1,0 +1,4 @@
+# Base requirements
+-r requirements.txt
+
+faiss-gpu==1.7.2
